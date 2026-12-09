@@ -1,0 +1,67 @@
+# Tag v<version> → Tests, .deb bauen, Release mit studio-installer.deb und install.sh.
+# Der Einzeiler lädt immer aus „latest“ dieses Repos:
+#   curl -fsSL https://github.com/<Konto>/<Repo>/releases/latest/download/install.sh | sudo bash
+# Marke und Cloud kommen aus den Repo-Variablen (README „Marke“): MARKE, CLOUD_URL (Pflicht), KASSENPLATZ_APP_GITHUB,
+# CLOUD_KEY_PUB (sonst gilt cloud-key.pub aus dem Repo).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Vorhandener Tag, z. B. v0.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      MARKE: ${{ vars.MARKE || 'Studio' }}
+      CLOUD_URL: ${{ vars.CLOUD_URL }}
+      INSTALLER_GITHUB: ${{ github.repository }}
+      KASSENPLATZ_APP_GITHUB: ${{ vars.KASSENPLATZ_APP_GITHUB }}
+      CLOUD_KEY_PUB: ${{ vars.CLOUD_KEY_PUB }}
+      MARKE_PFLICHT: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+
+      - name: Prüfen
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq python3-cryptography shellcheck lintian >/dev/null
+          python3 -m py_compile paket/opt/studio-installer/*.py
+          python3 -m unittest discover -s test -v
+          shellcheck -S warning install.sh baue-deb.sh iso/baue-iso.sh iso/veroeffentlichen.sh test/vm-test.sh \
+            paket/usr/bin/studio paket/usr/bin/studio-einrichtung paket/usr/bin/studio-betrieb \
+            paket/usr/lib/studio-installer/schreibtisch.sh paket/usr/lib/studio-installer/kiosk.sh \
+            paket/usr/lib/studio-installer/kiosk-schleife.sh
+
+      - name: .deb bauen
+        run: |
+          ./baue-deb.sh "${TAG#v}"
+          # Zur Information – /opt und eigene Dienste sind hier gewollt.
+          lintian --no-tag-display-limit dist/studio-installer.deb || true
+
+      - name: GitHub-Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V="${TAG#v}"
+          # install.sh lädt aus den Releases dieses Repos und nennt die Marke.
+          sed -i -e "s#__INSTALLER_QUELLE__#https://github.com/${GITHUB_REPOSITORY}/releases/latest/download#" \
+                 -e "s#__MARKE__#${MARKE//#/}#" install.sh
+          # Prüfsummen: studio-betrieb holt damit Updates dieses Pakets (betrieb.installer_aktualisieren).
+          (cd dist && sha256sum "studio-installer_${V}_all.deb" studio-installer.deb > SHA256SUMS)
+          DATEIEN=(dist/studio-installer.deb "dist/studio-installer_${V}_all.deb" dist/SHA256SUMS install.sh)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${DATEIEN[@]}" --clobber
+          else
+            gh release create "$TAG" "${DATEIEN[@]}" --verify-tag --title "${MARKE}-Installer $V" --generate-notes
+          fi
